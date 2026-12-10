@@ -1,5 +1,10 @@
 SHINYLIVE_DEFAULT_MAX_FILESIZE <- "100MB"
 SHINYLIVE_WASM_PACKAGES <- TRUE
+# Packages built into webR that are never downloaded, even when the app calls
+# them or `SHINYLIVE_DOWNLOAD_WASM_CORE_PACKAGES` lists them. webR's own `webr`
+# package (`webr::install()`, `webr::mount()`) is loaded before the app runs,
+# so the unrelated CRAN package of the same name could never be loaded.
+WEBR_BUILTIN_PKGS <- c("webr")
 
 # Sys env maximum filesize for asset bundling
 sys_env_max_filesize <- function() {
@@ -15,6 +20,44 @@ sys_env_wasm_packages <- function() {
     cli::cli_abort("Could not parse `wasm_packages` value: {.code {pkgs_env}}")
   }
   wasm_packages
+}
+
+# Parse a maximum file size into `fs::fs_bytes()`. `NA`, `Inf`, and negative
+# numbers turn the limit off (`Inf`); they may also be given as strings, since
+# values from environment variables are always strings.
+parse_max_filesize <- function(x, call = rlang::caller_env()) {
+  if (length(x) != 1 || !(is.character(x) || is.numeric(x) || is.logical(x))) {
+    cli::cli_abort(
+      "{.arg max_filesize} must be a single number or string, not {.obj_type_friendly {x}}.",
+      call = call
+    )
+  }
+  if (is.na(x)) {
+    return(fs::fs_bytes(Inf))
+  }
+  if (is.character(x)) {
+    x <- trimws(x)
+    if (toupper(x) %in% c("NA", "INF")) {
+      return(fs::fs_bytes(Inf))
+    }
+    x_num <- suppressWarnings(as.numeric(x))
+    if (!is.na(x_num)) {
+      x <- x_num
+    }
+  }
+  if (is.numeric(x) && x < 0) {
+    return(fs::fs_bytes(Inf))
+  }
+
+  bytes <- fs::fs_bytes(x)
+  if (is.na(bytes)) {
+    cli::cli_warn(c(
+      "!" = "Could not parse `max_filesize` value: {.code {x}}",
+      "i" = "Setting to {.code {SHINYLIVE_DEFAULT_MAX_FILESIZE}}"
+    ))
+    bytes <- fs::fs_bytes(SHINYLIVE_DEFAULT_MAX_FILESIZE)
+  }
+  bytes
 }
 
 # Resolve package list, dependencies listed in Depends and Imports
@@ -54,10 +97,15 @@ check_repo_pkg_version <- function(desc, ver, pkg) {
   }
 }
 
-get_wasm_assets <- function(desc, repo) {
+# URL of the folder of Wasm binaries built for the major.minor of `r_version`
+wasm_contrib_url <- function(repo, r_version) {
+  r_short <- gsub("\\.[^.]+$", "", r_version)
+  glue::glue("{repo}/bin/emscripten/contrib/{r_short}")
+}
+
+get_wasm_assets <- function(desc, repo, r_version) {
   pkg <- desc$Package
-  r_short <- gsub("\\.[^.]+$", "", WEBR_R_VERSION)
-  contrib <- glue::glue("{repo}/bin/emscripten/contrib/{r_short}")
+  contrib <- wasm_contrib_url(repo, r_version)
 
   # Cache the repository index in a persistent per-user cache (default 1h TTL)
   # so repeated lookups across renders avoid re-downloading the PACKAGES index.
@@ -170,7 +218,7 @@ repo_ref <- function(desc, repo, ver) {
 }
 
 # Lookup URL and metadata for Wasm binary package
-prepare_wasm_metadata <- function(pkg, metadata) {
+prepare_wasm_metadata <- function(pkg, metadata, r_version) {
   desc <- utils::packageDescription(pkg)
   repo <- desc$Repository
   prev_ref <- metadata$ref
@@ -228,18 +276,24 @@ prepare_wasm_metadata <- function(pkg, metadata) {
       metadata$ref <- desired_ref
     } else {
       if (is_runiverse) {
-        metadata$assets <- get_wasm_assets(desc, repo = desc$Repository)
+        metadata$assets <- get_wasm_assets(
+          desc,
+          repo = desc$Repository,
+          r_version = r_version
+        )
       } else if (grepl("Bioconductor", repo)) {
         # Use r-universe for Bioconductor packages
         metadata$assets <- get_wasm_assets(
           desc,
-          repo = "https://bioc.r-universe.dev"
+          repo = "https://bioc.r-universe.dev",
+          r_version = r_version
         )
       } else {
         # Fallback to repo.r-wasm.org lookup for CRAN and anything else
         metadata$assets <- get_wasm_assets(
           desc,
-          repo = "https://repo.r-wasm.org"
+          repo = "https://repo.r-wasm.org",
+          r_version = r_version
         )
       }
       metadata$type <- "package"
@@ -282,7 +336,8 @@ download_wasm_packages <- function(
   appdir,
   destdir,
   package_cache,
-  max_filesize
+  max_filesize,
+  r_version
 ) {
   max_filesize_missing <- is.null(sys_env_max_filesize()) &&
     is.null(max_filesize)
@@ -292,22 +347,35 @@ download_wasm_packages <- function(
     cli::cli_abort
   }
 
-  max_filesize <- max_filesize %||%
-    sys_env_max_filesize() %||%
-    SHINYLIVE_DEFAULT_MAX_FILESIZE
-  max_filesize <- if (is.na(max_filesize) || (max_filesize < 0)) {
-    Inf
-  } else {
-    max_filesize
-  }
-  max_filesize_val <- max_filesize
-  max_filesize <- fs::fs_bytes(max_filesize)
-  if (is.na(max_filesize)) {
-    cli::cli_warn(c(
-      "!" = "Could not parse `max_filesize` value: {.code {max_filesize_val}}",
-      "i" = "Setting to {.code {SHINYLIVE_DEFAULT_MAX_FILESIZE}}"
+  max_filesize <- parse_max_filesize(
+    max_filesize %||%
+      sys_env_max_filesize() %||%
+      SHINYLIVE_DEFAULT_MAX_FILESIZE
+  )
+
+  # Leave out a package with a file over `max_filesize`. The warning or error
+  # comes first, so an error leaves the files and `metadata.rds` as they were.
+  drop_too_large <- function(meta, pkg, pkg_subdir, size) {
+    # Read the size before its file is deleted below
+    size <- as.numeric(size)
+    max_filesize_cli_fn(c(
+      "!" = "The file size of package {.pkg {pkg}} is larger than the maximum allowed file size of {.strong {max_filesize}}.",
+      "!" = "This package will not be included as part of the WebAssembly asset bundle.",
+      "i" = "Set the maximum allowed size to {.code -1}, {.code Inf}, or {.code NA} to disable this check.",
+      "i" = if (max_filesize_missing) {
+        "Explicitly set the maximum allowed size to treat this as an error."
+      } else {
+        NULL
+      }
     ))
-    max_filesize <- fs::fs_bytes(SHINYLIVE_DEFAULT_MAX_FILESIZE)
+    if (fs::dir_exists(pkg_subdir)) {
+      fs::dir_delete(pkg_subdir)
+    }
+    meta$assets <- list()
+    meta$path <- NULL
+    # Kept so that a later export tries again once the limit allows this size
+    meta$dropped_size <- size
+    meta
   }
 
   # Core packages in base webR image that we don't need to download
@@ -320,6 +388,8 @@ download_wasm_packages <- function(
   if (length(pkgs_download_core) > 0) {
     shiny_pkgs <- setdiff(shiny_pkgs, pkgs_download_core)
   }
+  # Added after the allow list above, so it can't opt these back in
+  shiny_pkgs <- union(shiny_pkgs, WEBR_BUILTIN_PKGS)
 
   # App dependencies, ignoring base webR + shiny packages
   pkgs_app <- unique(renv::dependencies(appdir, quiet = is_quiet())$Package)
@@ -343,6 +413,7 @@ download_wasm_packages <- function(
   } else {
     list()
   }
+  prev_metadata <- drop_other_r_version(prev_metadata, pkg_dir, r_version)
 
   if (has_dependencies) {
     pkgs_app <- resolve_dependencies(pkgs_app)
@@ -385,10 +456,31 @@ download_wasm_packages <- function(
     } else {
       list()
     }
+    # A package dropped for its size is downloaded again once it fits
+    if (isTRUE(prev_meta$dropped_size <= max_filesize)) {
+      prev_meta$cached <- FALSE
+    }
     # Create package ref and lookup download URLs
-    meta <- prepare_wasm_metadata(pkg, prev_meta)
+    meta <- prepare_wasm_metadata(pkg, prev_meta, r_version)
+    meta[["_webr_r_version"]] <- r_version
 
-    if (!meta$cached) {
+    if (meta$cached) {
+      if (!is.null(meta$dropped_size)) {
+        # Still too large for the limit, so say so again
+        meta <- drop_too_large(meta, pkg, pkg_subdir, meta$dropped_size)
+      } else {
+        # The limit may be smaller than when these files were downloaded
+        paths <- fs::path(
+          pkg_subdir,
+          vapply(meta$assets, function(asset) asset$filename, character(1))
+        )
+        sizes <- fs::file_size(paths[fs::file_exists(paths)])
+        if (any(sizes > max_filesize)) {
+          meta <- drop_too_large(meta, pkg, pkg_subdir, max(sizes))
+        }
+      }
+    } else {
+      meta$dropped_size <- NULL
       wanted <- vapply(
         meta$assets,
         function(asset) asset$filename,
@@ -405,6 +497,8 @@ download_wasm_packages <- function(
       }
 
       # Download Wasm binaries and copy to static assets dir
+      meta$cached <- TRUE
+      meta$path <- NULL
       for (file in meta$assets) {
         path <- fs::path(pkg_subdir, file$filename)
 
@@ -415,24 +509,11 @@ download_wasm_packages <- function(
 
         # Disallow this package if an asset is too large
         if (fs::file_size(path) > max_filesize) {
-          fs::dir_delete(pkg_subdir)
-          meta$assets = list()
-          max_filesize_cli_fn(c(
-            "!" = "The file size of package {.pkg {pkg}} is larger than the maximum allowed file size of {.strong {max_filesize}}.",
-            "!" = "This package will not be included as part of the WebAssembly asset bundle.",
-            "i" = "Set the maximum allowed size to {.code -1}, {.code Inf}, or {.code NA} to disable this check.",
-            "i" = if (max_filesize_missing) {
-              "Explicitly set the maximum allowed size to treat this as an error."
-            } else {
-              NULL
-            }
-          ))
+          meta <- drop_too_large(meta, pkg, pkg_subdir, fs::file_size(path))
           break
         }
       }
 
-      meta$cached <- TRUE
-      meta$path <- NULL
       if (length(meta$assets) > 0) {
         meta$path <- glue::glue("packages/{pkg}/{meta$assets[[1]]$filename}")
       }
@@ -465,6 +546,28 @@ download_wasm_packages <- function(
   )
 
   invisible(metadata_file)
+}
+
+# Binaries built for another R version can't load in this webR, even when their
+# file name matches. Forget them and delete them from disk. Entries without
+# `_webr_r_version` come from older shinylive versions and are dropped too.
+#
+# The full R version is compared on purpose, even though binaries are grouped by
+# major.minor (see `wasm_contrib_url()`). A patch bump such as 4.6.0 -> 4.6.1
+# re-downloads everything. That costs a little time but keeps the check simple.
+drop_other_r_version <- function(metadata, pkg_dir, r_version) {
+  if (length(metadata) == 0) {
+    return(metadata)
+  }
+  keep <- vapply(
+    metadata,
+    function(item) identical(item[["_webr_r_version"]], r_version),
+    logical(1)
+  )
+  drop <- names(metadata)[!keep]
+  drop_dirs <- fs::path(pkg_dir, drop)
+  fs::dir_delete(drop_dirs[fs::dir_exists(drop_dirs)])
+  metadata[keep]
 }
 
 pkg_wrap <- function(x) {

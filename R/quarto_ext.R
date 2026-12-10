@@ -9,7 +9,8 @@
 #' @return Nothing. Values are printed to stdout.
 #' @section Command arguments:
 #'
-#' The first argument must be `"extension"`. This is done to match
+#' The first argument must be `"extension"` (or `"--version"`, which prints the
+#' R package version). This is done to match
 #' `py-shinylive` so that it can nest other sub-commands under the `extension`
 #' argument to minimize the api clutter the user can see.
 #'
@@ -93,17 +94,19 @@
 #'     ]
 #' * `extension app-resources`
 #'   * Prints app-specific resource files as JSON that should be added to the `"shinylive"` quarto html dependency.
-#'   * Currently, r-shinylive does not return any resource files.
+#'   * Reads the app's files as JSON from `con` (stdin by default), downloads
+#'     WebAssembly binaries of the app's R packages, and prints those files and
+#'     their `metadata.rds` as resources.
 #'   * Example
 #'     ```
 #'     [
 #'       {
-#'         "name": "shinylive/pyodide/anyio-3.7.0-py3-none-any.whl",
-#'         "path": "/<ASSETS_CACHE_DIR>/shinylive-0.2.0/shinylive/pyodide/anyio-3.7.0-py3-none-any.whl"
+#'         "name": "shinylive/webr/packages/metadata.rds",
+#'         "path": "/<QUARTO_PROJECT_DIR>/.quarto/_webr/destdir/shinylive/webr/packages/metadata.rds"
 #'       },
 #'       {
-#'         "name": "shinylive/pyodide/appdirs-1.4.4-py2.py3-none-any.whl",
-#'         "path": "/<ASSETS_CACHE_DIR>/shinylive-0.2.0/shinylive/pyodide/appdirs-1.4.4-py2.py3-none-any.whl"
+#'         "name": "shinylive/webr/packages/brio/brio_1.1.5.tgz",
+#'         "path": "/<QUARTO_PROJECT_DIR>/.quarto/_webr/destdir/shinylive/webr/packages/brio/brio_1.1.5.tgz"
 #'       },
 #'       ... # [ truncated ]
 #'     ]
@@ -128,7 +131,8 @@ quarto_ext <- function(
       "\t{.code quarto add quarto-ext/shinylive}",
       "",
       "R shinylive package version: {.field {SHINYLIVE_R_VERSION}}",
-      "Supported assets version: {.field {assets_version()}}"
+      # Not `assets_version()`: an error message must not use the network
+      "Supported assets series: {.field {SHINYLIVE_ASSETS_VERSION_DEFAULT}}"
     )
   }
 
@@ -186,11 +190,15 @@ quarto_ext <- function(
   ret <- switch(
     args[2],
     "info" = {
+      # Only `info` checks GitHub (and saves `versions.json`). It also
+      # downloads the assets: `versions.json` is only saved once the chosen
+      # version is downloaded, so the later commands choose the same version.
+      version <- resolve_assets_version(assets_version_input(NULL))
       list(
         "version" = SHINYLIVE_R_VERSION,
-        "assets_version" = assets_version(),
+        "assets_version" = version,
         "scripts" = list(
-          "codeblock-to-json" = quarto_codeblock_to_json_path()
+          "codeblock-to-json" = quarto_codeblock_to_json_path(version)
         )
       )
     },
@@ -205,10 +213,10 @@ quarto_ext <- function(
         cli::cli_abort("Expected {.arg --sw-dir} argument.")
       }
       # Language agnostic files
-      shinylive_base_deps_htmldep(sw_dir)
+      shinylive_base_deps_htmldep(sw_dir, version = quarto_assets_version())
     },
     "language-resources" = {
-      shinylive_r_resources()
+      shinylive_r_resources(version = quarto_assets_version())
       # shinylive_python_resources()
     },
     "app-resources" = {
@@ -233,7 +241,10 @@ quarto_ext <- function(
   invisible()
 }
 
-build_app_resources <- function(app_json) {
+build_app_resources <- function(
+  app_json,
+  version = quarto_assets_version()
+) {
   projdir <- Sys.getenv("QUARTO_PROJECT_DIR", ".")
   appdir <- fs::path(projdir, ".quarto", "_webr", "appdir")
   destdir <- fs::path(projdir, ".quarto", "_webr", "destdir")
@@ -252,8 +263,10 @@ build_app_resources <- function(app_json) {
   )
   lapply(app, function(file) {
     file_name <- fs::path_norm(file$name)
+    file_parts <- strsplit(file_name, "[/\\\\]")[[1]]
 
-    if (grepl("^(/|[.]{2})", file_name)) {
+    # `fs::is_absolute_path()` is also `TRUE` for `C:x.R` and `~user/x.R`
+    if (fs::is_absolute_path(file_name) || ".." %in% file_parts) {
       cli::cli_abort(c(
         "App file paths must be relative to the app directory",
         x = "Invalid file path: {.path {file$name}}"
@@ -266,15 +279,21 @@ build_app_resources <- function(app_json) {
     if (file$type == "text") {
       writeLines(file$content, file_path)
     } else {
-      try({
-        raw_content <- jsonlite::base64_dec(file$content)
-        writeBin(raw_content, file_path, useBytes = TRUE)
-      })
+      raw_content <- tryCatch(
+        jsonlite::base64_dec(file$content),
+        error = function(err) {
+          cli::cli_abort(
+            "Could not decode binary app file {.path {file$name}}.",
+            parent = err
+          )
+        }
+      )
+      writeBin(raw_content, file_path, useBytes = TRUE)
     }
   })
 
   wasm_packages <- sys_env_wasm_packages()
-  if (wasm_packages && wasm_packages_able(assets_version())) {
+  if (wasm_packages && wasm_packages_able(version)) {
     # Download wasm binaries ready to embed into Quarto deps
     withr::with_options(
       list(shinylive.quiet = TRUE),
@@ -282,7 +301,8 @@ build_app_resources <- function(app_json) {
         appdir,
         destdir,
         package_cache = TRUE,
-        max_filesize = NULL
+        max_filesize = NULL,
+        r_version = assets_webr_r_version(version)
       )
     )
   }
@@ -306,8 +326,17 @@ build_app_resources <- function(app_json) {
   )
 }
 
-quarto_codeblock_to_json_path <- function() {
-  file.path(assets_dir(), "scripts", "codeblock-to-json.js")
+# The assets version for the commands after `info`. The extension runs `info`
+# first for each document, and only `info` checks GitHub (and saves
+# `versions.json` once the chosen version is downloaded). The later commands,
+# each in its own R process, only read `versions.json`, so they all use the
+# same downloaded version in one render.
+quarto_assets_version <- function() {
+  resolve_assets_version(assets_version_input(NULL), check = FALSE)
+}
+
+quarto_codeblock_to_json_path <- function(version = assets_version()) {
+  file.path(assets_dir(version), "scripts", "codeblock-to-json.js")
 }
 
 # def package_deps(json_file: Optional[str]) -> None:

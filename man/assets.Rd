@@ -10,20 +10,20 @@
 \title{Manage shinylive assets}
 \usage{
 assets_download(
-  version = assets_version(),
+  version = NULL,
   ...,
   dir = assets_cache_dir(),
-  url = assets_bundle_url(version)
+  url = assets_bundle_url(version, dir = dir)
 )
 
 assets_ensure(
-  version = assets_version(),
+  version = NULL,
   ...,
   dir = assets_cache_dir(),
-  url = assets_bundle_url(version)
+  url = assets_bundle_url(version, dir = dir)
 )
 
-assets_cleanup(..., dir = assets_cache_dir())
+assets_cleanup(..., keep = NULL, dir = assets_cache_dir())
 
 assets_remove(versions, ..., dir = assets_cache_dir())
 
@@ -32,15 +32,28 @@ assets_info(quiet = FALSE)
 assets_version()
 }
 \arguments{
-\item{version}{The version of the assets to download.}
+\item{version}{The version of the assets: an exact version (\code{"0.11.0"}), a
+series (\code{"0.11.*"}), or \code{"latest"} (or \code{"*"}). See \code{\link[=export]{export()}} for
+details. When \code{NULL} (the default), the \code{SHINYLIVE_ASSETS_VERSION} environment
+variable is used if set, and otherwise the default series of this version
+of \pkg{shinylive} (\code{"0.11.*"}).}
 
 \item{...}{Ignored.}
 
 \item{dir}{The asset cache directory. Unless testing, the default behavior
 should be used.}
 
-\item{url}{The URL to download the assets from. Unless testing, the default
-behavior should be used.}
+\item{url}{The URL of an assets tarball to download, such as a mirror.
+When set, GitHub is never used: the version is chosen from the saved
+release list and the downloaded assets. For a series or \code{"latest"}, the
+tarball may hold any matching version. For an exact version, the tarball
+must hold a \verb{shinylive-<version>} folder.}
+
+\item{keep}{In \code{assets_cleanup()}, the versions to keep: exact versions
+(\code{"0.11.0"}) and series (\code{"0.11.*"}) or \code{"latest"}. For a series, only
+the newest downloaded match is kept. Defaults to the default series of
+this version of \pkg{shinylive} (\code{"0.11.*"}), plus the
+\code{SHINYLIVE_ASSETS_VERSION} environment variable if set.}
 
 \item{versions}{The assets versions to remove.}
 
@@ -50,15 +63,18 @@ print the assets information to the console.}
 \value{
 \code{assets_version()} returns the version of the currently supported Shinylive.
 
-All other methods return \code{invisible()}.
+\code{assets_download()} invisibly returns the cache directory and
+\code{assets_ensure()} invisibly returns the assets directory for \code{version}.
+
+\code{assets_cleanup()} and \code{assets_remove()} return \code{invisible()}.
 }
 \description{
 Helper methods for managing shinylive assets.
 }
 \section{Functions}{
 \itemize{
-\item \code{assets_download()}: Downloads the shinylive assets bundle from GitHub and
-extracts it to the specified directory. The bundle will always be
+\item \code{assets_download()}: Downloads the shinylive assets bundle from GitHub (or
+\code{url}) and extracts it to the specified directory. The bundle will always be
 downloaded from GitHub, even if it already exists in the cache directory
 (\verb{dir=}).
 
@@ -67,16 +83,20 @@ copy of shinylive is not installed, it will be downloaded and installed.
 If a local copy of shinylive is installed, its path will be returned.
 
 \item \code{assets_cleanup()}: Removes local copies of shinylive web assets, except for
-the one used by the current version of \pkg{shinylive}.
+those matched by \code{keep}. Also removes temp files older than 10 minutes
+that an interrupted download left in \code{dir}.
 
 \item \code{assets_remove()}: Removes a local copies of shinylive web assets.
 
 \item \code{assets_info()}: Prints information about the local shinylive assets that
-have been installed. Invisibly returns a table of installed asset versions
-and their associated paths.
+have been installed. Returns a table of installed asset versions and their
+associated paths, invisibly unless \code{quiet = TRUE}.
 
-\item \code{assets_version()}: Returns the version of the currently supported Shinylive
-assets version. If the \code{SHINYLIVE_ASSETS_VERSION} environment variable is set,
-that value will be used.
+\item \code{assets_version()}: Returns the exact Shinylive assets version to use. It is
+the newest release in the default series (\code{"0.11.*"}), checked on GitHub
+at most once a day, or the highest downloaded version when offline. If
+the \code{SHINYLIVE_ASSETS_VERSION} environment variable is set, it is used
+instead (an exact version, a series, or \code{"latest"}). The result is
+remembered for the R session and may download the assets.
 
 }}

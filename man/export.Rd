@@ -22,7 +22,12 @@ export(
 \arguments{
 \item{appdir}{Directory containing the application.}
 
-\item{destdir}{Destination directory.}
+\item{destdir}{Destination directory. Keep \code{appdir} and \code{destdir} as
+separate folders, like \code{export("myapp", "site")}. \code{destdir} must not be
+\code{appdir} or a folder that holds \code{appdir}, so \code{export(".", ".")} and
+\code{export("myapp", ".")} are errors. A \code{destdir} inside \code{appdir}, like
+\code{export(".", "site")}, works (it is left out of the app), but is not
+recommended.}
 
 \item{...}{Ignored}
 
@@ -36,22 +41,47 @@ not set.}
 of the output app's static assets. Logical, defaults to \code{TRUE}. The default
 value can be changed by setting the environment variable
 \code{SHINYLIVE_WASM_PACKAGES} to \code{TRUE} or \code{1} to enable, \code{FALSE} or \code{0} to
-disable.}
+disable.
+
+The CRAN package \code{webr} is never included. webR has its own built-in
+package named \code{webr} (with functions like \code{webr::install()}), and it is
+loaded before the app starts, so the CRAN package can't be loaded in
+Shinylive. If your app needs functions from the CRAN \code{webr} package, copy
+them into your app's code instead. Packages that the CRAN \code{webr} package
+uses, like \code{moonBook} or \code{rrtable}, are still included when your app uses
+them directly.}
 
 \item{package_cache}{Cache downloaded binary WebAssembly packages. Defaults
 to \code{TRUE}.}
 
 \item{max_filesize}{Maximum file size for bundling of WebAssembly package
-assets. Parsed by \code{\link[fs:fs_bytes]{fs::fs_bytes()}}. Defaults to \code{"100M"}. The default
+assets. Parsed by \code{\link[fs:fs_bytes]{fs::fs_bytes()}}. Defaults to \code{"100MB"}. The default
 value can be changed by setting the environment variable
-\code{SHINYLIVE_DEFAULT_MAX_FILESIZE}. Set to \code{Inf}, \code{NA} or \code{-1} to disable.}
+\code{SHINYLIVE_DEFAULT_MAX_FILESIZE}. Set to \code{Inf}, \code{NA} or \code{-1} (or \code{"Inf"},
+\code{"NA"} or \code{"-1"}) to disable.}
 
 \item{assets_version}{The version of the Shinylive assets to use in the
-exported app. Defaults to \code{\link[=assets_version]{assets_version()}}. Note, not all custom assets
-versions may work with this release of \pkg{shinylive}. Please visit the
+exported app. One of:
+\itemize{
+\item A series, such as \code{"0.11.*"}: the newest matching release.
+\item \code{"latest"} (or \code{"*"}): the newest release.
+\item An exact version, such as \code{"0.11.0"}. Use this for builds that must
+repeat exactly.
+}
+
+For a series or \code{"latest"}, GitHub is checked for new releases at most
+once a day (once an hour after a failed check). If the check fails, the
+newest known match (in the saved list or already downloaded) is used with
+a warning. If nothing matches, it is an error, except that the default
+series falls back to \code{"0.11.0"}. To avoid the check, use an exact
+version, such as \code{"0.11.0"}.
+
+When \code{NULL} (the default), the \code{SHINYLIVE_ASSETS_VERSION} environment
+variable is used if set, and otherwise the default series of this version
+of \pkg{shinylive} (\code{"0.11.*"}). Versions outside the default series may not work with this
+release of \pkg{shinylive}. See the
 \href{https://github.com/posit-dev/shinylive/releases}{shinylive asset releases}
-website to learn more information about the available \code{assets_version}
-values.}
+for the available versions.}
 
 \item{template_dir}{Path to a custom template directory to use when exporting
 the shinylive app. The template can be copied from the shinylive assets
@@ -66,7 +96,7 @@ templates).
 With shinylive assets > 0.4.1, the default export template supports the
 following parameters:
 \enumerate{
-\item \code{title}: The title of the app. Defaults to \code{"Shiny app"}.
+\item \code{title}: The title of the app. Defaults to \code{"Shiny App"}.
 \item \code{include_in_head}, \code{include_before_body}, \code{include_after_body}: Raw
 HTML to be included in the \verb{<head>}, just after the opening \verb{<body>},
 or just before the closing \verb{</body>} tag, respectively.

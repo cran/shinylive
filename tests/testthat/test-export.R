@@ -88,7 +88,7 @@ test_that("export - server.R", {
 
 test_that("export with template", {
   skip_if_assets_unavailable()
-  skip_if(assets_version() <= "0.4.1")
+  skip_if(assets_version() <= package_version("0.4.1"))
 
   # For local testing until next release after 0.4.1
   # withr::local_envvar(list("SHINYLIVE_ASSETS_VERSION" = "0.4.1"))
@@ -225,4 +225,24 @@ test_that("export - non utf8 paths", {
   expect_silent({
     export(app_dir, out_dir)
   })
+})
+
+test_that("check_subdir() keeps subdir inside destdir", {
+  expect_equal(check_subdir(""), "")
+  expect_equal(check_subdir("."), "")
+  expect_equal(check_subdir("./a//b/"), "a/b")
+  expect_error(check_subdir("../x"), "must not contain")
+  expect_error(check_subdir("a/../../x"), "must not contain")
+  expect_error(check_subdir("/abs"), "absolute path")
+  expect_error(check_subdir(c("a", "b")), "single string")
+})
+
+test_that("export() rejects a subdir outside destdir", {
+  skip_on_cran()
+  appdir <- withr::local_tempdir()
+  writeLines("library(shiny)", fs::path(appdir, "app.R"))
+  expect_error(
+    export(appdir, withr::local_tempdir(), subdir = "../escape"),
+    "must not contain"
+  )
 })
